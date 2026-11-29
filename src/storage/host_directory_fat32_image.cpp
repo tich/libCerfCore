@@ -31,6 +31,36 @@ constexpr uint8_t  kAttrDirectory = 0x10u;
 constexpr uint8_t  kAttrArchive   = 0x20u;
 constexpr uint8_t  kAttrVolumeId  = 0x08u;
 
+/* mspart.dll (the WinCE storage-manager partition driver) only ever
+   creates a "PartN"/"DSKn:" device for a partition table entry whose
+   type byte it recognizes (confirmed by decompiling it: it walks a
+   fixed partition-table list checking for FAT type codes 0x01/0x04/
+   0x06/0x0B/0x0C/0x0E, and the 0xAA55 signature at +0x1FE) - a bare
+   FAT32 volume with no MBR at LBA0 at all produces zero recognized
+   entries, so no store is ever created for the guest to open, no
+   matter how valid the FAT32 content itself is. This is the fix for a
+   real chevy_mylink boot symptom (BYOMLoader's "IseMMCMount->
+   OpenStore() is failed") - same single-partition, whole-cylinder-
+   aligned MBR layout compactflash_fat16.cpp already uses for its own
+   FAT16 cards, with 0x0C (FAT32, LBA) as the partition type. */
+constexpr uint32_t kPartStart   = 63u;
+constexpr uint32_t kPartType    = 0x0Cu;
+constexpr uint32_t kSecPerTrack = 63u;
+constexpr uint32_t kHeads       = 16u;
+
+/* MBR CHS byte-pack: [head][sector | cyl[9:8]][cyl[7:0]], cyl clamped to
+   10 bits - same packing compactflash_fat16.cpp's own PackChs uses. */
+void PackChs(uint32_t lba, uint8_t out[3]) {
+    uint32_t c = lba / (kSecPerTrack * kHeads);
+    const uint32_t rem = lba % (kSecPerTrack * kHeads);
+    uint32_t h = rem / kSecPerTrack;
+    uint32_t s = rem % kSecPerTrack + 1;
+    if (c > 1023) { c = 1023; h = kHeads - 1; s = kSecPerTrack; }
+    out[0] = static_cast<uint8_t>(h);
+    out[1] = static_cast<uint8_t>((s & 0x3F) | ((c >> 8) << 6));
+    out[2] = static_cast<uint8_t>(c & 0xFF);
+}
+
 struct FatNode {
     std::u16string       name;
     uint8_t               sfn[11] = {};
@@ -203,10 +233,28 @@ bool HostDirectoryFat32Image::Build(const std::string& root_dir, const std::stri
     const uint32_t data_clusters = std::max(used_clusters, kMinClusters);
     const uint32_t fat_entries   = data_clusters + 2u;
     const uint32_t fat_sectors   = (fat_entries * 4u + kBytesPerSec - 1u) / kBytesPerSec;
-    const uint32_t total_sectors = kReserved + kNumFats * fat_sectors + data_clusters * kSecPerClus;
+    const uint32_t vol_sectors   = kReserved + kNumFats * fat_sectors + data_clusters * kSecPerClus;
+    /* Whole-cylinder card size: else CE's FATFS/partition driver derives
+       fewer clusters from the disk's (smaller) CHS size than this BPB
+       reports - same reasoning compactflash_fat16.cpp's own total_sectors
+       rounding already relies on. */
+    const uint32_t kCylSectors = kSecPerTrack * kHeads;
+    const uint32_t total_sectors =
+        ((kPartStart + vol_sectors + kCylSectors - 1u) / kCylSectors) * kCylSectors;
 
     image_.assign(static_cast<size_t>(total_sectors) * kBytesPerSec, 0u);
-    uint8_t* bs = image_.data();
+
+    fat_volume_layout::MbrPartition part;
+    part.status = 0x80;
+    PackChs(kPartStart, part.chs_first);
+    part.type = static_cast<uint8_t>(kPartType);
+    PackChs(kPartStart + vol_sectors - 1u, part.chs_last);
+    part.start_lba = kPartStart;
+    part.sectors = vol_sectors;
+    fat_volume_layout::WriteMbrPartition(image_.data(), 0, part);
+    fat_volume_layout::WriteBootSignature(image_.data());
+
+    uint8_t* bs = image_.data() + static_cast<size_t>(kPartStart) * kBytesPerSec;
 
     fat_volume_layout::Bpb bpb;
     bpb.jump[0] = 0xEB; bpb.jump[1] = 0x58; bpb.jump[2] = 0x90;
@@ -216,9 +264,10 @@ bool HostDirectoryFat32Image::Build(const std::string& root_dir, const std::stri
     bpb.reserved_sectors = static_cast<uint16_t>(kReserved);
     bpb.num_fats = static_cast<uint8_t>(kNumFats);
     bpb.media = 0xF8;
-    bpb.sectors_per_track = 63;
-    bpb.num_heads = 16;
-    bpb.total_sectors32 = total_sectors;
+    bpb.sectors_per_track = static_cast<uint16_t>(kSecPerTrack);
+    bpb.num_heads = static_cast<uint16_t>(kHeads);
+    bpb.hidden_sectors = kPartStart;
+    bpb.total_sectors32 = vol_sectors;
     fat_volume_layout::WriteBpb(bs, bpb);
 
     uint8_t padded_label[11];
@@ -238,11 +287,11 @@ bool HostDirectoryFat32Image::Build(const std::string& root_dir, const std::stri
     fat_volume_layout::WriteFat32Extension(bs, ext);
     fat_volume_layout::WriteBootSignature(bs);
 
-    fat_volume_layout::WriteFsInfo(image_.data() + kBytesPerSec, data_clusters - used_clusters,
+    fat_volume_layout::WriteFsInfo(bs + kBytesPerSec, data_clusters - used_clusters,
                                    kRootClus + used_clusters);
-    std::memcpy(image_.data() + 6u * kBytesPerSec, bs, kBytesPerSec);
+    std::memcpy(bs + 6u * kBytesPerSec, bs, kBytesPerSec);
 
-    uint8_t* fat0 = image_.data() + kReserved * kBytesPerSec;
+    uint8_t* fat0 = bs + kReserved * kBytesPerSec;
     cerf::le::Put32(fat0 + 0u, 0x0FFFFFF8u);
     cerf::le::Put32(fat0 + 4u, kEoc);
     cerf::le::Put32(fat0 + fat_sectors * kBytesPerSec + 0u, 0x0FFFFFF8u);
@@ -261,8 +310,7 @@ bool HostDirectoryFat32Image::Build(const std::string& root_dir, const std::stri
     WriteFatChain(fat0, fat_sectors, kRootClus, root.clusters);
 
     const uint32_t data_start = (kReserved + kNumFats * fat_sectors) * kBytesPerSec;
-    WriteDirectoryTable(image_.data(), data_start, kSecPerClus * kBytesPerSec, root, true, 0u,
-                        label11);
+    WriteDirectoryTable(bs, data_start, kSecPerClus * kBytesPerSec, root, true, 0u, label11);
 
     sector_count_ = total_sectors;
     return true;
