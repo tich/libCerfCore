@@ -132,7 +132,23 @@ void Au1300Dbdma::WriteWord(uint32_t addr, uint32_t value) {
             }
             c.dbell = value;
             return;
-        case kChanIrq:     c.irq = value;     return;
+        case kChanIrq: {
+            /* au1xxx_dbdma.h on ddma_irq: "Reflected in global intstat,
+               don't clear this until global intstat is read/used" - i.e.
+               ddma_irq (per channel) is the real bit; the global
+               ddma_intstat Au1300DbdmaConf models is a live mirror of it,
+               not an independently-clearable register. A channel can only
+               stop being reported in intstat by the guest clearing ITS
+               OWN ddma_irq here - found live: the guest only ever
+               toggled ddma_inten (the enable mask) in an endless loop
+               after a transfer completed, never touching ddma_intstat at
+               all, because intstat was never designed to be writable in
+               the first place. */
+            const bool was_pending = (c.irq & 1u) != 0u;
+            c.irq = value;
+            if (was_pending && (value & 1u) == 0u) conf_->ClearChannelIrq(off / kChanStride);
+            return;
+        }
         case kChanByteCnt: c.bytecnt = value; return;
         default: HaltUnsupportedAccess("WriteWord", addr, value);
     }
@@ -292,11 +308,14 @@ void Au1300DbdmaConf::WriteWord(uint32_t addr, uint32_t value) {
     switch (addr - MmioBase()) {
         case kRegConf:     conf_ = value;     return;
         case kRegIntStat:
-            /* Stored verbatim, same as before this file's other three
-               registers - no live access to this one has been seen yet,
-               so whether the guest expects write-1-to-clear or a plain
-               overwrite is unconfirmed; MarkChannelDone() is the only
-               thing that needs to set a bit here, and it ORs directly. */
+            /* Confirmed live: the guest never writes this register at all
+               (only ddma_inten and the per-channel ddma_irq) - consistent
+               with au1xxx_dbdma.h's own comment that intstat is a live
+               mirror of the per-channel ddma_irq bits, not an
+               independently-clearable register (see Au1300Dbdma::
+               WriteWord's kChanIrq case, which is the real clear path).
+               Stored verbatim on the off chance something does write it,
+               but nothing is known to rely on that. */
             intstat_ = value;
             UpdateIrq();
             return;
@@ -324,6 +343,11 @@ void Au1300DbdmaConf::RestoreState(StateReader& r) {
 
 void Au1300DbdmaConf::MarkChannelDone(uint32_t channel) {
     intstat_ |= (1u << channel);
+    UpdateIrq();
+}
+
+void Au1300DbdmaConf::ClearChannelIrq(uint32_t channel) {
+    intstat_ &= ~(1u << channel);
     UpdateIrq();
 }
 

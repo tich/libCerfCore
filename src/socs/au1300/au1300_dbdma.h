@@ -101,6 +101,12 @@ public:
        DBDMA channel's real interrupt line feeds into. */
     void MarkChannelDone(uint32_t channel);
 
+    /* Clears channel `channel`'s bit in ddma_intstat once the guest clears
+       that channel's own ddma_irq (see Au1300Dbdma::WriteWord's kChanIrq
+       case) - intstat is a read-only mirror of the per-channel bits, not
+       an independently writable register. */
+    void ClearChannelIrq(uint32_t channel);
+
 private:
     void UpdateIrq();
 
