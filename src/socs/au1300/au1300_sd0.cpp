@@ -1,6 +1,7 @@
 #include <cerfcore/peripherals/peripheral_base.h>
 
 #include <cerfcore/boards/board_context.h>
+#include "au1300_dbdma.h"
 #include "au1300_id.h"
 #include "au1300_irq.h"
 #include <cerfcore/core/cerf_emulator.h>
@@ -13,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace cerfcore {
 
@@ -80,11 +82,22 @@ constexpr uint32_t kOffTimeout = 0x38u;
 constexpr uint32_t kCmdGo      = 0x00000001u;
 constexpr uint32_t kCmdCtMask  = 0x000000F0u;
 constexpr uint32_t kCmdCt0     = 0x00000000u;  /* no data phase */
+/* CT_2 (0x20) is single-block read; CT_1/CT_3/CT_4 (write, multi-write,
+   multi-read) are not modeled yet (see IssueCommand's Fatal::Die) - left
+   unnamed here since an unused-but-defined constant would fail this
+   project's -Werror build. */
+constexpr uint32_t kCmdCt2     = 0x00000020u;  /* single-block read */
 constexpr uint32_t kCmdCiMask  = 0x0000FF00u;
 constexpr uint32_t kCmdCiShift = 8u;
 constexpr uint32_t kCmdRtMask  = 0x00FF0000u;
 constexpr uint32_t kCmdRt0     = 0x00000000u;  /* no response */
 constexpr uint32_t kCmdRt2     = 0x00020000u;  /* R2: 136-bit CID/CSD */
+
+/* HalInitDmaChannel's own naming ("Channel 6 initialized for SDIO0 TX",
+   "Channel 7...SDIO0 RX") - channel 7 carries card-to-host read data
+   (the host receives); channel 6 (host -> card writes) is unused until
+   CT_1/CT_3 write support is added. */
+constexpr uint32_t kDmaChanRx = 7u;  /* card -> host (read) */
 
 /* SD_STATUS bit definitions (au1100_mmc.h): CR = command response ready,
    set by the hardware once a command's response (or lack of one) is
@@ -127,7 +140,8 @@ public:
     }
 
     void OnReady() override {
-        irq_ = &emu_.Get<Au1300Irq>();
+        irq_   = &emu_.Get<Au1300Irq>();
+        dbdma_ = &emu_.Get<Au1300Dbdma>();
         emu_.Get<GuestCpuReset>().RegisterResetListener([this](ResetLineKind) {
             regs_.fill(0u);
             UpdateIrq();
@@ -199,10 +213,10 @@ private:
 
     void IssueCommand(uint32_t cmd_word) {
         const uint32_t ct = cmd_word & kCmdCtMask;
-        if (ct != kCmdCt0) {
+        if (ct != kCmdCt0 && ct != kCmdCt2) {
             emu_.Get<Fatal>().Die(
                 "Au1300 SD0: SD_CMD 0x%08X requests a data phase (CT=0x%X) - "
-                "block data transfer over SD0 is not modeled yet",
+                "only single-block read (CT_2) is modeled so far",
                 cmd_word, ct);
         }
 
@@ -253,6 +267,7 @@ private:
                 }
                 regs_[kOffResp0 / 4u] = resp[0];
                 regs_[kOffStatus / 4u] |= kStatusCr;
+                if (ct == kCmdCt2) MoveReadBlock(card, index);
                 break;
             case MmcCommandResult::Long:
                 if (rt != kCmdRt2) {
@@ -266,6 +281,25 @@ private:
                 break;
         }
         UpdateIrq();
+    }
+
+    /* Moves the block the command just produced (card->ReadData()) to the
+       guest over DBDMA channel 7 (SDIO0 RX), then ends the data phase the
+       same way CMD17/18 leave SdCardBase in SdState::Data expecting.
+       Evidence this is the right channel/ordering: channel 7's doorbell
+       rang once at boot (au1300_dbdma.cpp's grounding comment), and
+       au1xmmc_prepare_data() always arms the descriptor before
+       au1xmmc_send_command() issues the SD_CMD that triggers it, so the
+       descriptor this reads is expected to already be valid by now. */
+    void MoveReadBlock(MmcCard* card, uint8_t index) {
+        std::vector<uint8_t> data = card->ReadData();
+        if (data.empty()) {
+            emu_.Get<Fatal>().Die(
+                "Au1300 SD0: CMD%u's SD_CMD asked for a single-block read "
+                "but the card produced no data", static_cast<unsigned>(index));
+        }
+        dbdma_->TransferBlock(kDmaChanRx, /*to_host=*/true, data);
+        card->EndDataPhase();
     }
 
     /* AU1300_SD0_INT fires whenever an enabled SD_STATUS bit is set -
@@ -295,7 +329,8 @@ private:
         regs_[kOffResp0 / 4u] = ((clean[0] >> 8) & 0x00FFFFFFu) | ((clean[1] & 0xFFu) << 24u);
     }
 
-    Au1300Irq*                        irq_ = nullptr;
+    Au1300Irq*                        irq_   = nullptr;
+    Au1300Dbdma*                      dbdma_ = nullptr;
     std::array<uint32_t, kSize / 4u> regs_{};
 };
 

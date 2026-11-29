@@ -24,6 +24,26 @@ void EncodeSdCid(const SdCardCid& cid, uint32_t out[4]) {
     out[0] = (uint32_t(cid[12]) << 24) | (uint32_t(cid[13]) << 16) | (uint32_t(cid[14]) << 8) | cid[15];
 }
 
+/* Physical Layer Simplified Spec 4.10 Table 4-28 / linux mmc/card.h's
+   SD_SCR_BUS_WIDTH_1=1<<0, SD_SCR_BUS_WIDTH_4=1<<2 (used by
+   drivers/mmc/core/sd.c's mmc_decode_scr(), which UNSTUFF_BITS()s this
+   same 64-bit field: bits[63:60]=SCR_STRUCTURE, bits[59:56]=SD_SPEC,
+   bit55=DATA_STAT_AFTER_ERASE, bits[54:52]=SD_SECURITY,
+   bits[51:48]=SD_BUS_WIDTHS). This card: SCR_STRUCTURE=0, SD_SPEC=2
+   (Version 2.00 - matches an SDHC card's CCS=1 OCR bit), everything
+   else 0 except SD_BUS_WIDTHS claiming both 1-bit and 4-bit support
+   (true of effectively every real SD card, and the project's own
+   ACMD6/SET_BUS_WIDTH already accepts either without modeling a real
+   bus-width state, so there is nothing for this bit to contradict).
+   Unlike EncodeSdCid/EncodeSdCsdV2, the SCR is a DATA block (sent over
+   the data lines like any sector read, not through SD_RESP0-3), so this
+   produces plain wire-order bytes, not response[]-shifted words. */
+void EncodeScr(uint8_t out[kScrBytes]) {
+    out[0] = (0u << 4) | 2u;          // SCR_STRUCTURE=0, SD_SPEC=2
+    out[1] = (0u << 7) | (0u << 4) | 0x5u;  // erase=0, security=0, bus_widths=0b0101
+    for (uint32_t i = 2; i < kScrBytes; ++i) out[i] = 0u;
+}
+
 // Physical Layer Simplified Spec 4.10 §5.3.2, Table 5-16: CSD Version 2.0.
 void EncodeSdCsdV2(const SdCsdFields& csd, uint32_t out[4]) {
     uint8_t b[16] = {};
@@ -81,6 +101,17 @@ MmcCommandResult SdCardBase::Command(uint8_t index, uint32_t argument, uint32_t 
             if (before != SdState::Idle && before != SdState::Ready) break;
             state_      = SdState::Ready;
             response[0] = kOcrBusy | kOcrCcs | kOcrVoltage;
+            return MmcCommandResult::Short;
+
+        case kAcmdSendScr:
+            // Same single-block-read shape as CMD17 (state_ -> Data, host
+            // ends the phase via EndDataPhase()), just a fixed 8-byte
+            // "sector" instead of SectorCount()-bounded card storage.
+            if (before != SdState::Tran) break;
+            read_data_.resize(kScrBytes);
+            EncodeScr(read_data_.data());
+            state_      = SdState::Data;
+            response[0] = StatusWord(before) | kR1AppCmd;
             return MmcCommandResult::Short;
 
         default:

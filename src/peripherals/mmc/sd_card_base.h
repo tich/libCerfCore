@@ -49,7 +49,13 @@ constexpr uint8_t kCmdWriteBlock       = 24u;
 constexpr uint8_t kCmdWriteMultiBlock  = 25u;
 constexpr uint8_t kAcmdSetBusWidth     = 6u;
 constexpr uint8_t kAcmdSdSendOpCond    = 41u;
+// Physical Layer Simplified Spec 4.10 Table 4-28: SEND_SCR - an 8-byte
+// single-block read of the SD Configuration Register, same response/data
+// shape as CMD17 (R1 then one data block), just a fixed 8-byte "sector".
+constexpr uint8_t kAcmdSendScr         = 51u;
 constexpr uint8_t kCmdAppCmd           = 55u;
+
+constexpr uint32_t kScrBytes = 8u;
 
 constexpr uint32_t kBlockBytes = 512u;
 
