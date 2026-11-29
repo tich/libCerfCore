@@ -28,6 +28,7 @@ constexpr uint32_t kPartStart   = 63;
 constexpr uint32_t kSecPerTrack = 63;
 constexpr uint32_t kHeads       = 16;
 constexpr uint8_t  kMedia       = 0xF8;
+constexpr uint8_t  kAttrArchive = 0x20u;
 constexpr uint8_t  kPartType    = 0x06;     /* MBR type: FAT16B */
 constexpr uint16_t kEoc16       = 0xFFFFu;
 constexpr uint32_t kMinClusters = 4096;     /* >= 4085 -> FAT16, not FAT12 */
@@ -140,7 +141,7 @@ bool CompactFlashFat16Builder::Build(const std::string& out_path,
     uint8_t* dir = img.data() + root_off;
     for (const auto& e : entries)
         dir = cf_fat::EmitFileDir(dir, e.name, e.sfn, e.lfn_count, e.ntres, e.first_clus,
-                                  static_cast<uint32_t>(e.data.size()));
+                                  static_cast<uint32_t>(e.data.size()), kAttrArchive);
 
     const std::size_t data_start =
         (static_cast<std::size_t>(kPartStart) + kReserved + kNumFats * fat_sectors

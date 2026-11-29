@@ -110,7 +110,8 @@ uint32_t LfnSlotCount(const std::u16string& name) {
 }
 
 uint8_t* EmitFileDir(uint8_t* dir, const std::u16string& name, const uint8_t sfn[11],
-                     uint32_t lfn_count, uint8_t ntres, uint32_t first_clus, uint32_t size) {
+                     uint32_t lfn_count, uint8_t ntres, uint32_t first_clus, uint32_t size,
+                     uint8_t attr) {
     const uint8_t sum = LfnChecksum(sfn);
     for (int seq = static_cast<int>(lfn_count); seq >= 1; --seq) {
         uint8_t* le = dir;
@@ -130,7 +131,7 @@ uint8_t* EmitFileDir(uint8_t* dir, const std::u16string& name, const uint8_t sfn
         dir += 32;
     }
     std::memcpy(dir, sfn, 11);
-    dir[11] = 0x20;        /* ATTR_ARCHIVE */
+    dir[11] = attr;
     dir[12] = ntres;
     cerf::le::Put16(dir + 20, static_cast<uint16_t>(first_clus >> 16));
     cerf::le::Put16(dir + 26, static_cast<uint16_t>(first_clus & 0xFFFF));

@@ -26,6 +26,7 @@ constexpr uint32_t kNumFats     = 2;
 constexpr uint32_t kRootClus    = 2;
 constexpr uint32_t kMinClusters = 66000;   /* > 65525 -> valid FAT32 */
 constexpr uint32_t kEoc         = 0x0FFFFFFFu;
+constexpr uint8_t  kAttrArchive = 0x20u;
 
 }  /* namespace */
 
@@ -126,7 +127,7 @@ bool CompactFlashFat32Builder::Build(const std::string& out_path,
     dir += 32;
     for (const auto& e : entries)
         dir = cf_fat::EmitFileDir(dir, e.name, e.sfn, e.lfn_count, e.ntres, e.first_clus,
-                                  static_cast<uint32_t>(e.data.size()));
+                                  static_cast<uint32_t>(e.data.size()), kAttrArchive);
 
     /* File payloads. */
     for (const auto& e : entries) {
