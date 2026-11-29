@@ -98,6 +98,11 @@ MmcCommandResult SdCardBase::Command(uint8_t index, uint32_t argument, uint32_t 
         rca_         = 0u;
         return MmcCommandResult::NoResponse;
 
+    case kCmdSendOpCondMmc:
+        // This is an SD card, not MMC - it has no CMD1 at all, in any
+        // state, same reasoning as kCmdIoSendOpCond below.
+        return MmcCommandResult::NoResponse;
+
     case kCmdIoSendOpCond:
         // Not an SDIO card - ignored unconditionally, in any state, exactly
         // like SdCardBase's own card-select/CID commands ignore a

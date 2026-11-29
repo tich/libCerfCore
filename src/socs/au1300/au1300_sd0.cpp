@@ -2,8 +2,10 @@
 
 #include <cerfcore/boards/board_context.h>
 #include "au1300_id.h"
+#include "au1300_irq.h"
 #include <cerfcore/core/cerf_emulator.h>
 #include <cerfcore/core/fatal.h>
+#include <cerfcore/core/log.h>
 #include <cerfcore/socs/guest_cpu_reset.h>
 #include <cerfcore/state/state_stream.h>
 #include "../../peripherals/mmc/mmc_card.h"
@@ -97,6 +99,24 @@ constexpr uint32_t kStatusCr  = 0x00010000u;
    "no card" apart from "card declined to answer this particular command". */
 constexpr uint32_t kStatusRat = 0x00020000u;
 
+/* AU1300_SD0_INT, Linux arch/mips/include/asm/mach-au1x00/au1000.h (v3.5
+   tree, where Au1300 support was added - absent from the v2.6.30 tree
+   this file's other comments cite): "#define AU1300_SD0_INT
+   (AU1300_FIRST_INT + 89)" - GPIC source 89 (bank 2 bit 25 = 64+25),
+   immediately after AU1300_UART0_INT (+88) and before AU1300_USB_INT
+   (+90, this project's own already-grounded kUsbIrqSource in
+   au1300_ehci.cpp) - that neighbor is an independent cross-check, since
+   both numbers come from the same enum.
+
+   Without this, the guest's SD driver (like Linux's au1xmmc.c, whose
+   au1xmmc_send_command() does not busy-wait for a response outside the
+   single STOP_CMD case) has no way to learn a command completed - it
+   waits on an interrupt-signalled event that nothing ever sets, and the
+   whole SD mount thread stalls forever after the first command. Found
+   live: CMD5 got its correct RAT timeout response, and the driver never
+   issued another SD_CMD for the rest of a 20 s boot. */
+constexpr int kSd0IrqSource = 89;
+
 class Au1300Sd0 : public Peripheral {
 public:
     using Peripheral::Peripheral;
@@ -107,7 +127,11 @@ public:
     }
 
     void OnReady() override {
-        emu_.Get<GuestCpuReset>().RegisterResetListener([this](ResetLineKind) { regs_.fill(0u); });
+        irq_ = &emu_.Get<Au1300Irq>();
+        emu_.Get<GuestCpuReset>().RegisterResetListener([this](ResetLineKind) {
+            regs_.fill(0u);
+            UpdateIrq();
+        });
         emu_.Get<PeripheralDispatcher>().Register(this);
     }
 
@@ -129,11 +153,21 @@ public:
     void WriteWord(uint32_t addr, uint32_t value) override {
         const uint32_t off = addr - kBase;
         switch (off) {
-            case kOffTxPort: case kOffRxPort: case kOffConfig: case kOffEnable:
+            case kOffTxPort: case kOffRxPort: case kOffEnable:
             case kOffConfig2: case kOffBlkSize: case kOffDebug:
             case kOffCmdArg: case kOffResp3: case kOffResp2:
             case kOffResp1: case kOffResp0: case kOffTimeout:
                 regs_[off / 4u] = value;
+                return;
+            case kOffConfig:
+                /* au1xmmc.c's AU1XMMC_INTERRUPTS write at reset reuses this
+                   same register's bits (SD_CONFIG_CR/RAT/...) as the IRQ
+                   enable mask for the identically-named SD_STATUS bits -
+                   the project's own IRQ_ON/IRQ_OFF helpers in that driver
+                   only ever touch SD_CONFIG, never a separate mask
+                   register, so there is none to model. */
+                regs_[off / 4u] = value;
+                UpdateIrq();
                 return;
             case kOffCmd:
                 /* SD_CMD_GO self-clears the instant the command goes on the
@@ -148,6 +182,7 @@ public:
                    confirmed by the live write of 0xFFFFFFFF ("clear all")
                    right after init, decompiled VA 0xC09B2B8C. */
                 regs_[off / 4u] &= ~value;
+                UpdateIrq();
                 return;
             default: HaltUnsupportedAccess("WriteWord", addr, value);
         }
@@ -185,6 +220,13 @@ private:
         const uint32_t argument = regs_[kOffCmdArg / 4u];
         const MmcCommandResult result = card->Command(index, argument, resp);
 
+        /* Trace instrument (chevy_mylink SD mount investigation): every
+           command this controller dispatches, since nothing else in this
+           boot logs SD0 traffic and the guest's own command sequence past
+           CMD5 is otherwise invisible. */
+        LOG(Boot, "Au1300 SD0: CMD%u arg=0x%08X rt=0x%06X -> result=%d resp0=0x%08X\n",
+            static_cast<unsigned>(index), argument, rt, static_cast<int>(result), resp[0]);
+
         switch (result) {
             case MmcCommandResult::NoResponse:
                 if (rt == kCmdRt0) {
@@ -201,7 +243,7 @@ private:
                        == SD_STATUS_RAT confirms RAT is that timeout bit. */
                     regs_[kOffStatus / 4u] |= kStatusRat;
                 }
-                return;
+                break;
             case MmcCommandResult::Short:
                 if (rt == kCmdRt0 || rt == kCmdRt2) {
                     emu_.Get<Fatal>().Die(
@@ -211,7 +253,7 @@ private:
                 }
                 regs_[kOffResp0 / 4u] = resp[0];
                 regs_[kOffStatus / 4u] |= kStatusCr;
-                return;
+                break;
             case MmcCommandResult::Long:
                 if (rt != kCmdRt2) {
                     emu_.Get<Fatal>().Die(
@@ -221,8 +263,18 @@ private:
                 }
                 EncodeLongResponse(resp);
                 regs_[kOffStatus / 4u] |= kStatusCr;
-                return;
+                break;
         }
+        UpdateIrq();
+    }
+
+    /* AU1300_SD0_INT fires whenever an enabled SD_STATUS bit is set -
+       SD_CONFIG doubles as that enable mask (see the kOffConfig write
+       case above). */
+    void UpdateIrq() {
+        const bool pending = (regs_[kOffStatus / 4u] & regs_[kOffConfig / 4u]) != 0u;
+        if (pending) irq_->AssertIrq(kSd0IrqSource);
+        else         irq_->DeAssertIrq(kSd0IrqSource);
     }
 
     /* au1xmmc_cmd_complete(): "The CRC is omitted from the response, so
@@ -243,6 +295,7 @@ private:
         regs_[kOffResp0 / 4u] = ((clean[0] >> 8) & 0x00FFFFFFu) | ((clean[1] & 0xFFu) << 24u);
     }
 
+    Au1300Irq*                        irq_ = nullptr;
     std::array<uint32_t, kSize / 4u> regs_{};
 };
 

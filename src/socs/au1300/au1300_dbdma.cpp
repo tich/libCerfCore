@@ -3,6 +3,7 @@
 #include <cerfcore/boards/board_context.h>
 #include "au1300_id.h"
 #include <cerfcore/core/cerf_emulator.h>
+#include <cerfcore/core/log.h>
 #include <cerfcore/socs/guest_cpu_reset.h>
 #include <cerfcore/state/state_stream.h>
 #include "../../peripherals/peripheral_dispatcher.h"
@@ -105,7 +106,20 @@ public:
             case kChanCfg:     c.cfg = value;    return;
             case kChanDesptr:  c.desptr = value;  return;
             case kChanStatptr: c.statptr = value; return;
-            case kChanDbell:   c.dbell = value;   return;
+            case kChanDbell:
+                /* Trace instrument (chevy_mylink SD mount investigation):
+                   channels 6/7 are SDIO0 TX/RX (HalInitDmaChannel log); a
+                   doorbell ring here is the only way to tell whether the
+                   guest's SD driver moves card data through DBDMA at all,
+                   since this model does not yet move any real bytes. */
+                if (off / kChanStride == 6u || off / kChanStride == 7u) {
+                    LOG(Boot, "Au1300 DBDMA: doorbell rung on channel %u "
+                              "(SDIO0 %s), desptr=0x%08X\n",
+                        static_cast<unsigned>(off / kChanStride),
+                        off / kChanStride == 6u ? "TX" : "RX", c.desptr);
+                }
+                c.dbell = value;
+                return;
             case kChanIrq:     c.irq = value;     return;
             case kChanByteCnt: c.bytecnt = value; return;
             default: HaltUnsupportedAccess("WriteWord", addr, value);

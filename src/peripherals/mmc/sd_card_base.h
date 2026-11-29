@@ -22,6 +22,12 @@ namespace cerfcore {
 namespace cerf_sd {
 
 constexpr uint8_t kCmdGoIdleState      = 0u;
+// JEDEC eMMC SEND_OP_COND - a dual-protocol (SD/MMC) host probes with this
+// MMC-only command before falling back to the SD-specific CMD8/ACMD41
+// sequence (mirrors the real Linux MMC core's mmc_rescan(), which tries
+// mmc_attach_mmc() - CMD1 - before mmc_attach_sd()). An SD card has no
+// CMD1 at all, so, like CMD5 below, this card's silence is the signal.
+constexpr uint8_t kCmdSendOpCondMmc    = 1u;
 // SDIO Simplified Specification IO_SEND_OP_COND - sent by every host before
 // CMD8 to probe for an SDIO card (Physical Layer Simplified Spec 4.10 Figure
 // 4-2's card identification flow starts here). This card is a plain SD
