@@ -22,6 +22,12 @@ namespace cerfcore {
 namespace cerf_sd {
 
 constexpr uint8_t kCmdGoIdleState      = 0u;
+// SDIO Simplified Specification IO_SEND_OP_COND - sent by every host before
+// CMD8 to probe for an SDIO card (Physical Layer Simplified Spec 4.10 Figure
+// 4-2's card identification flow starts here). This card is a plain SD
+// memory card, not SDIO, so it does not answer CMD5 at all - the card's
+// silence is how the host tells the two kinds apart.
+constexpr uint8_t kCmdIoSendOpCond     = 5u;
 constexpr uint8_t kCmdAllSendCid       = 2u;
 constexpr uint8_t kCmdSendRelativeAddr = 3u;
 constexpr uint8_t kCmdSelectCard       = 7u;

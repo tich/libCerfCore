@@ -98,6 +98,12 @@ MmcCommandResult SdCardBase::Command(uint8_t index, uint32_t argument, uint32_t 
         rca_         = 0u;
         return MmcCommandResult::NoResponse;
 
+    case kCmdIoSendOpCond:
+        // Not an SDIO card - ignored unconditionally, in any state, exactly
+        // like SdCardBase's own card-select/CID commands ignore a
+        // non-matching RCA by returning NoResponse rather than Halting.
+        return MmcCommandResult::NoResponse;
+
     case kCmdSendIfCond:
         // Physical Layer Simplified Spec 4.10 §4.3.13, Table 4-28 (R7):
         // echo the check pattern and voltage range unchanged.

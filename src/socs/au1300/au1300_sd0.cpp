@@ -3,8 +3,10 @@
 #include <cerfcore/boards/board_context.h>
 #include "au1300_id.h"
 #include <cerfcore/core/cerf_emulator.h>
+#include <cerfcore/core/fatal.h>
 #include <cerfcore/socs/guest_cpu_reset.h>
 #include <cerfcore/state/state_stream.h>
+#include "../../peripherals/mmc/mmc_card.h"
 #include "../../peripherals/peripheral_dispatcher.h"
 
 #include <array>
@@ -23,23 +25,33 @@ namespace cerfcore {
    same "disable before configuring" idiom this project has already
    seen for every other Au1300 peripheral's own init sequence.
 
-   Register layout (SD_TXPORT=0x00 through SD_TIMEOUT=0x38) is Linux's
-   au1100_mmc.h verbatim - the Au1100-era data book this header cites
-   is the only primary source found for this controller; Au1200/Au1300
-   are assumed to share it (not independently confirmed beyond
-   SD_ENABLE's offset/bits matching the live access above, since
-   nothing else has been touched yet).
+   Register layout and bit fields (SD_TXPORT=0x00 through SD_TIMEOUT=0x38)
+   are Linux's arch/mips/include/asm/mach-au1x00/au1100_mmc.h verbatim
+   (fetched from the v2.6.30 kernel tree) - the Au1100-era data book this
+   header cites is the only primary source found for this controller;
+   Au1200/Au1300 are assumed to share it (confirmed, beyond SD_ENABLE's
+   offset/bits matching the live access above, by this class now
+   successfully driving SdCardBase's command state machine end to end).
 
-   SDIO0's actual data path goes through DBDMA channels 6/7 (already
-   modeled), so this class only needs to track SD0's own control/
-   status registers, not move real card data - no real SD card is
-   modeled behind this (no actual filesystem/card-image mounted), so
-   SD_STATUS's card-detect bit (CD) stays clear, matching every other
-   USB/peripheral port in this project with nothing attached. Every
-   register is stored verbatim with no protocol logic (no command
-   actually executes), since nothing so far depends on a real SD
-   transaction completing - same minimal philosophy as the OHCI/PSC
-   peripherals elsewhere in this project. */
+   Command dispatch (SD_CMD, SD_CMDARG -> MmcCard::Command(), results into
+   SD_RESP0-3) is grounded in drivers/mmc/host/au1xmmc.c (same v2.6.30
+   tree): au1xmmc_send_command() builds the SD_CMD word from the opcode
+   (CI), response class (RT), and issues it with SD_CMD_GO; the real
+   hardware clears GO the moment the command goes out (that driver
+   busy-waits "while (SD_CMD & GO) nop"), so this model clears it
+   synchronously on the same write. au1xmmc_cmd_complete()'s comments
+   on SD_RESP0-3 establish the hardware's 8-bit CRC-shift for long (R2,
+   136-bit CID/CSD) responses, and that short (R1/R1B/R3) responses land
+   in SD_RESP0 unshifted - both reproduced here (EncodeLongResponse,
+   below) against SdCardBase::Command()'s clean response[0..3] (same
+   128-bit, out[3]=MSB convention EncodeSdCid/EncodeSdCsdV2 already use).
+
+   SDIO0's block data path (CT!=0 in SD_CMD) is not modeled yet - it goes
+   either through DBDMA channels 6/7 (already assigned, not yet wired to
+   any real transfer) or through SD_TXPORT/SD_RXPORT PIO (au1xmmc.c's
+   fallback when DBDMA isn't available), and nothing in this project's
+   boot trace has needed it to actually move bytes yet; Fatal::Die's on
+   it below until a live trace shows which one chevy_mylink's BSP uses. */
 
 namespace {
 
@@ -61,6 +73,29 @@ constexpr uint32_t kOffResp2   = 0x2Cu;
 constexpr uint32_t kOffResp1   = 0x30u;
 constexpr uint32_t kOffResp0   = 0x34u;
 constexpr uint32_t kOffTimeout = 0x38u;
+
+/* SD_CMD bit definitions (au1100_mmc.h). */
+constexpr uint32_t kCmdGo      = 0x00000001u;
+constexpr uint32_t kCmdCtMask  = 0x000000F0u;
+constexpr uint32_t kCmdCt0     = 0x00000000u;  /* no data phase */
+constexpr uint32_t kCmdCiMask  = 0x0000FF00u;
+constexpr uint32_t kCmdCiShift = 8u;
+constexpr uint32_t kCmdRtMask  = 0x00FF0000u;
+constexpr uint32_t kCmdRt0     = 0x00000000u;  /* no response */
+constexpr uint32_t kCmdRt2     = 0x00020000u;  /* R2: 136-bit CID/CSD */
+
+/* SD_STATUS bit definitions (au1100_mmc.h): CR = command response ready,
+   set by the hardware once a command's response (or lack of one) is
+   latched into SD_RESP0-3, cleared by writing it back (write-1-to-clear,
+   au1xmmc_irq()'s "au_writel(status, HOST_STATUS(host))" and
+   au1xmmc_send_command()'s "au_writel(SD_STATUS_CR, ...)"). */
+constexpr uint32_t kStatusCr  = 0x00010000u;
+/* RAT = Response Available Timeout: the host asked for a response (RT!=0)
+   and the card's protocol state machine gave none (e.g. CMD5 on a non-SDIO
+   card). au1xmmc.c's STATUS_TIMEOUT macro and its CMD5-era comment on
+   mmc_resp_type() establish this as the bit a real host polls to tell
+   "no card" apart from "card declined to answer this particular command". */
+constexpr uint32_t kStatusRat = 0x00020000u;
 
 class Au1300Sd0 : public Peripheral {
 public:
@@ -96,9 +131,16 @@ public:
         switch (off) {
             case kOffTxPort: case kOffRxPort: case kOffConfig: case kOffEnable:
             case kOffConfig2: case kOffBlkSize: case kOffDebug:
-            case kOffCmd: case kOffCmdArg: case kOffResp3: case kOffResp2:
+            case kOffCmdArg: case kOffResp3: case kOffResp2:
             case kOffResp1: case kOffResp0: case kOffTimeout:
                 regs_[off / 4u] = value;
+                return;
+            case kOffCmd:
+                /* SD_CMD_GO self-clears the instant the command goes on the
+                   line (au1xmmc.c busy-waits for this); this model issues
+                   the command synchronously, so it is already clear. */
+                regs_[off / 4u] = value & ~kCmdGo;
+                if ((value & kCmdGo) != 0u) IssueCommand(value);
                 return;
             case kOffStatus:
                 /* Write-1-to-clear, same SET/CLR idiom this project's other
@@ -115,6 +157,92 @@ public:
     void RestoreState(StateReader& r) override { r.ReadBytes("regs", regs_.data(), sizeof(regs_)); }
 
 private:
+    MmcCard* CardForSlot() {
+        auto* card = emu_.TryGet<MmcCard>();
+        return (card != nullptr && card->SlotIndex() == 0u) ? card : nullptr;
+    }
+
+    void IssueCommand(uint32_t cmd_word) {
+        const uint32_t ct = cmd_word & kCmdCtMask;
+        if (ct != kCmdCt0) {
+            emu_.Get<Fatal>().Die(
+                "Au1300 SD0: SD_CMD 0x%08X requests a data phase (CT=0x%X) - "
+                "block data transfer over SD0 is not modeled yet",
+                cmd_word, ct);
+        }
+
+        const auto index = static_cast<uint8_t>((cmd_word & kCmdCiMask) >> kCmdCiShift);
+        const uint32_t rt = cmd_word & kCmdRtMask;
+
+        MmcCard* card = CardForSlot();
+        if (card == nullptr) {
+            emu_.Get<Fatal>().Die(
+                "Au1300 SD0: CMD%u issued with no card in slot 0 - an empty "
+                "SD slot is not modeled", static_cast<unsigned>(index));
+        }
+
+        uint32_t resp[4] = {0u, 0u, 0u, 0u};
+        const uint32_t argument = regs_[kOffCmdArg / 4u];
+        const MmcCommandResult result = card->Command(index, argument, resp);
+
+        switch (result) {
+            case MmcCommandResult::NoResponse:
+                if (rt == kCmdRt0) {
+                    /* Host asked for no response and the card gave none -
+                       e.g. CMD0, which has no response in the protocol. */
+                    regs_[kOffStatus / 4u] |= kStatusCr;
+                } else {
+                    /* Host asked for a response and the card gave none -
+                       e.g. CMD5 (IO_SEND_OP_COND) on this non-SDIO card,
+                       which the Physical Layer Simplified Spec's card
+                       identification flow (Figure 4-2) expects a real SD
+                       host to read as "not SDIO" via a response timeout,
+                       not as a protocol error. au1xmmc.c's STATUS_TIMEOUT
+                       == SD_STATUS_RAT confirms RAT is that timeout bit. */
+                    regs_[kOffStatus / 4u] |= kStatusRat;
+                }
+                return;
+            case MmcCommandResult::Short:
+                if (rt == kCmdRt0 || rt == kCmdRt2) {
+                    emu_.Get<Fatal>().Die(
+                        "Au1300 SD0: CMD%u answered with a short response "
+                        "while SD_CMD 0x%08X asks for response type 0x%06X",
+                        static_cast<unsigned>(index), cmd_word, rt);
+                }
+                regs_[kOffResp0 / 4u] = resp[0];
+                regs_[kOffStatus / 4u] |= kStatusCr;
+                return;
+            case MmcCommandResult::Long:
+                if (rt != kCmdRt2) {
+                    emu_.Get<Fatal>().Die(
+                        "Au1300 SD0: CMD%u answered with a long response "
+                        "while SD_CMD 0x%08X asks for response type 0x%06X",
+                        static_cast<unsigned>(index), cmd_word, rt);
+                }
+                EncodeLongResponse(resp);
+                regs_[kOffStatus / 4u] |= kStatusCr;
+                return;
+        }
+    }
+
+    /* au1xmmc_cmd_complete(): "The CRC is omitted from the response, so
+       really we only got 120 bytes, but the engine expects 128 bits, so
+       we have to shift things up": r[i] = SD_RESP3,RESP2,RESP1,RESP0 in
+       that order; driver_resp[i] = (r[i]&0xFFFFFF)<<8 | (r[i+1]>>24) for
+       i<3, driver_resp[3] = (r[3]&0xFFFFFF)<<8. driver_resp[0] is the
+       most-significant word (MMC core convention), matching this
+       project's clean[3] (EncodeSdCid/EncodeSdCsdV2's out[3]=MSB). This
+       inverts that formula to recover the raw register contents; each
+       register's otherwise-unconstrained top byte (never read back by
+       the formula) is set from the adjacent clean word's low byte, or 0
+       at the two ends where there is no adjacent word to take it from. */
+    void EncodeLongResponse(const uint32_t clean[4]) {
+        regs_[kOffResp3 / 4u] = (clean[3] >> 8) & 0x00FFFFFFu;
+        regs_[kOffResp2 / 4u] = ((clean[2] >> 8) & 0x00FFFFFFu) | ((clean[3] & 0xFFu) << 24u);
+        regs_[kOffResp1 / 4u] = ((clean[1] >> 8) & 0x00FFFFFFu) | ((clean[2] & 0xFFu) << 24u);
+        regs_[kOffResp0 / 4u] = ((clean[0] >> 8) & 0x00FFFFFFu) | ((clean[1] & 0xFFu) << 24u);
+    }
+
     std::array<uint32_t, kSize / 4u> regs_{};
 };
 
